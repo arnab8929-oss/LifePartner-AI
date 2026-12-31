@@ -3,11 +3,14 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 from catboost import CatBoostRegressor
 from sklearn.ensemble import ExtraTreesRegressor
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
+
+GEMINI_MODEL = "gemini-2.5-flash"
 
 # ---------------------------------------------------------------------------
 # App Configuration & Clean Consumer Styling
@@ -48,6 +51,13 @@ APP_CSS = """
         border-radius: 16px;
         padding: 1.25rem 1.35rem;
         margin-bottom: 1rem;
+    }
+    .ai-box {
+        background: linear-gradient(135deg, rgba(99, 102, 241, 0.14), rgba(16, 185, 129, 0.10));
+        border: 1px solid rgba(129, 140, 248, 0.35);
+        border-radius: 16px;
+        padding: 1.25rem 1.45rem;
+        margin-top: 1rem;
     }
     .pill {
         display: inline-block;
@@ -201,6 +211,15 @@ TRUST_SOCIAL_FAMILY_COLS = [
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def get_api_key() -> str:
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
 def resolve_path(key: str) -> str | None:
     if os.path.exists(DEFAULT_PATHS[key]):
         return DEFAULT_PATHS[key]
@@ -269,22 +288,72 @@ def jaccard_pct(set_a: set, set_b: set) -> float:
 
 
 def compatibility_from_dicts(a_map: Dict[str, str], b_map: Dict[str, str]):
-    s1 = jaccard_pct({f"{c}:{a_map[c]}" for c in EMOTIONAL_COMM_COLS}, {f"{c}:{b_map[c]}" for c in EMOTIONAL_COMM_COLS})
-    s2 = jaccard_pct({f"{c}:{a_map[c]}" for c in LIFESTYLE_FIN_COLS}, {f"{c}:{b_map[c]}" for c in LIFESTYLE_FIN_COLS})
-    s3 = jaccard_pct({f"{c}:{a_map[c]}" for c in TRUST_SOCIAL_FAMILY_COLS}, {f"{c}:{b_map[c]}" for c in TRUST_SOCIAL_FAMILY_COLS})
+    s1 = jaccard_pct(
+        {f"{c}:{a_map[c]}" for c in EMOTIONAL_COMM_COLS},
+        {f"{c}:{b_map[c]}" for c in EMOTIONAL_COMM_COLS},
+    )
+    s2 = jaccard_pct(
+        {f"{c}:{a_map[c]}" for c in LIFESTYLE_FIN_COLS},
+        {f"{c}:{b_map[c]}" for c in LIFESTYLE_FIN_COLS},
+    )
+    s3 = jaccard_pct(
+        {f"{c}:{a_map[c]}" for c in TRUST_SOCIAL_FAMILY_COLS},
+        {f"{c}:{b_map[c]}" for c in TRUST_SOCIAL_FAMILY_COLS},
+    )
     return s1, s2, s3, round((s1 + s2 + s3) / 3.0, 2)
 
 
-def compatibility_from_rows(row_a: pd.DataFrame, row_b: pd.DataFrame):
-    def factor(cols: List[str]) -> float:
-        sa = {f"{c}:{v}" for c in cols for v in row_a[c].astype(str).tolist()}
-        sb = {f"{c}:{v}" for c in cols for v in row_b[c].astype(str).tolist()}
-        return jaccard_pct(sa, sb)
+# ---------------------------------------------------------------------------
+# AI Suggestions Helper (Uses Streamlit Secrets / Env)
+# ---------------------------------------------------------------------------
+def generate_ai_suggestions(context_title: str, summary_lines: List[str]) -> str:
+    api_key = get_api_key()
+    if not api_key:
+        return "Add `GEMINI_API_KEY` to Streamlit Secrets to enable AI suggestions."
 
-    s1 = factor(EMOTIONAL_COMM_COLS)
-    s2 = factor(LIFESTYLE_FIN_COLS)
-    s3 = factor(TRUST_SOCIAL_FAMILY_COLS)
-    return s1, s2, s3, round((s1 + s2 + s3) / 3.0, 2)
+    prompt = (
+        "You are a warm, grounded relationship reflection coach for LifePartner AI.\n"
+        f"Section: {context_title}\n"
+        "Results:\n" + "\n".join(f"- {line}" for line in summary_lines) + "\n\n"
+        "Provide concise, practical, empathetic suggestions:\n"
+        "1. Key strengths or alignment noticed\n"
+        "2. 1-2 areas to reflect on or discuss\n"
+        "3. One concrete next step\n"
+        "Keep it supportive, non-judgmental, and clear that scores are self-reflection tools, not guarantees."
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.6, "maxOutputTokens": 450},
+    }
+
+    try:
+        resp = requests.post(url, params={"key": api_key}, json=payload, timeout=25)
+        resp.raise_for_status()
+        data = resp.json()
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return "No AI suggestions were returned for this result."
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+        return text or "No AI suggestions were returned for this result."
+    except requests.exceptions.RequestException as exc:
+        return f"Could not fetch AI suggestions right now ({exc})."
+
+
+def render_ai_suggestions_block(title: str, lines: List[str]):
+    st.markdown('<div class="ai-box">', unsafe_allow_html=True)
+    st.markdown("### ✨ AI Suggestions")
+    if not get_api_key():
+        st.caption("Add `GEMINI_API_KEY` in Streamlit Secrets to show suggestions.")
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    with st.spinner("Generating personalized AI suggestions..."):
+        suggestion_text = generate_ai_suggestions(title, lines)
+    st.markdown(suggestion_text)
+    st.markdown("</div>", unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +391,11 @@ def build_individual_engine(csv_path: str):
 def build_partner_engine(csv_path: str):
     df = pd.read_csv(csv_path).drop(columns=["respondent_id"], errors="ignore")
     score_cols = [t[0] for t in PARTNER_TARGETS]
-    cat_score_cols = [c.replace("score", "category") for c in score_cols if c.replace("score", "category") in df.columns]
+    cat_score_cols = [
+        c.replace("score", "category")
+        for c in score_cols
+        if c.replace("score", "category") in df.columns
+    ]
     cat_cols = [c for c in PARTNER_CAT_COLS if c in df.columns]
     encoded, encoders, options = fit_encoders(df, cat_cols)
     feature_cols = [c for c in encoded.columns if c not in (score_cols + cat_score_cols)]
@@ -412,7 +485,7 @@ if section == "Overview":
     with c3:
         st.markdown('<div class="glass-card">', unsafe_allow_html=True)
         st.subheader("Couple Compatibility")
-        st.write("Compare two profiles to view emotional, lifestyle, trust, and overall alignment.")
+        st.write("Compare two sets of responses to view emotional, lifestyle, trust, and overall alignment.")
         st.markdown("</div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------
@@ -450,11 +523,16 @@ elif section == "Individual Assessment":
     if st.button("View My Assessment", type="primary"):
         X_row = encode_input_row(answers, engine["features"], engine["encoders"])
         results = []
+        summary_lines = []
         for target_col, title in INDIVIDUAL_TARGETS:
             score = float(engine["models"][target_col].predict(X_row)[0])
-            results.append((title, score, individual_label(score)))
+            tag = individual_label(score)
+            results.append((title, score, tag))
+            summary_lines.append(f"{title}: {score:.1f}/100 ({tag})")
+
         st.markdown("### Your Results")
         render_scores(results)
+        render_ai_suggestions_block("Individual Assessment", summary_lines)
 
 # ---------------------------------------------------------------------------
 # Section 2: Partner Assessment
@@ -491,11 +569,16 @@ elif section == "Partner Assessment":
     if st.button("View Partner Priorities", type="primary"):
         X_row = encode_input_row(answers, engine["features"], engine["encoders"])
         results = []
+        summary_lines = []
         for target_col, title in PARTNER_TARGETS:
             score = float(engine["models"][target_col].predict(X_row)[0])
-            results.append((title, score, partner_label(score)))
+            tag = partner_label(score)
+            results.append((title, score, tag))
+            summary_lines.append(f"{title}: {score:.1f}/100 ({tag})")
+
         st.markdown("### Your Expectation Priorities")
         render_scores(results)
+        render_ai_suggestions_block("Partner Assessment", summary_lines)
 
 # ---------------------------------------------------------------------------
 # Section 3: Couple Compatibility
@@ -515,74 +598,50 @@ elif section == "Couple Compatibility":
     girl_path = resolve_path("girls")
     all_cols = EMOTIONAL_COMM_COLS + LIFESTYLE_FIN_COLS + TRUST_SOCIAL_FAMILY_COLS
 
-    mode = st.radio(
-        "Comparison Mode",
-        ["Saved Profiles", "Custom Comparison"],
-        horizontal=True,
-    )
+    boys_df = pd.read_csv(boy_path) if boy_path else None
+    girls_df = pd.read_csv(girl_path) if girl_path else None
+    fallback_opts = [
+        "Balanced",
+        "Structured",
+        "Flexible",
+        "Reflective",
+        "Occasional",
+        "Rarely",
+    ]
 
-    if mode == "Saved Profiles":
-        if not boy_path or not girl_path:
-            st.info("Saved profile pairs aren't available locally. Switch to **Custom Comparison**.")
-            st.stop()
+    a_inputs: Dict[str, str] = {}
+    b_inputs: Dict[str, str] = {}
 
-        boys_df = pd.read_csv(boy_path)
-        girls_df = pd.read_csv(girl_path)
-
-        l_col, r_col = st.columns(2)
-        with l_col:
-            boy_ids = sorted(boys_df["couple_id"].unique().tolist())
-            boy_id = st.selectbox("Profile A ID", boy_ids)
-        with r_col:
-            girl_ids = sorted(girls_df["couple_id"].unique().tolist())
-            default_idx = girl_ids.index(3) if 3 in girl_ids else 0
-            girl_id = st.selectbox("Profile B ID", girl_ids, index=default_idx)
-
-        if st.button("Check Compatibility", type="primary"):
-            s1, s2, s3, overall = compatibility_from_rows(
-                boys_df[boys_df["couple_id"] == boy_id],
-                girls_df[girls_df["couple_id"] == girl_id],
+    left, right = st.columns(2)
+    with left:
+        st.markdown("### Person A")
+        for col in all_cols:
+            opts = (
+                sorted(boys_df[col].dropna().astype(str).unique().tolist())
+                if boys_df is not None and col in boys_df.columns
+                else fallback_opts
             )
-            st.markdown("### Compatibility Breakdown")
-            render_compatibility_results(s1, s2, s3, overall)
+            a_inputs[col] = st.selectbox(col.replace("_", " ").title(), opts, key=f"a_{col}")
 
-    else:
-        boys_df = pd.read_csv(boy_path) if boy_path else None
-        girls_df = pd.read_csv(girl_path) if girl_path else None
-        fallback_opts = [
-            "Balanced",
-            "Structured",
-            "Flexible",
-            "Reflective",
-            "Occasional",
-            "Rarely",
+    with right:
+        st.markdown("### Person B")
+        for col in all_cols:
+            opts = (
+                sorted(girls_df[col].dropna().astype(str).unique().tolist())
+                if girls_df is not None and col in girls_df.columns
+                else fallback_opts
+            )
+            b_inputs[col] = st.selectbox(col.replace("_", " ").title(), opts, key=f"b_{col}")
+
+    if st.button("Check Compatibility", type="primary"):
+        s1, s2, s3, overall = compatibility_from_dicts(a_inputs, b_inputs)
+        st.markdown("### Compatibility Breakdown")
+        render_compatibility_results(s1, s2, s3, overall)
+
+        summary_lines = [
+            f"Emotional & Communication Similarity: {s1:.1f}%",
+            f"Lifestyle & Financial Similarity: {s2:.1f}%",
+            f"Trust, Social & Family Similarity: {s3:.1f}%",
+            f"Overall Match: {overall:.1f}%",
         ]
-
-        a_inputs: Dict[str, str] = {}
-        b_inputs: Dict[str, str] = {}
-
-        left, right = st.columns(2)
-        with left:
-            st.markdown("### Person A")
-            for col in all_cols:
-                opts = (
-                    sorted(boys_df[col].dropna().astype(str).unique().tolist())
-                    if boys_df is not None and col in boys_df.columns
-                    else fallback_opts
-                )
-                a_inputs[col] = st.selectbox(col.replace("_", " ").title(), opts, key=f"a_{col}")
-
-        with right:
-            st.markdown("### Person B")
-            for col in all_cols:
-                opts = (
-                    sorted(girls_df[col].dropna().astype(str).unique().tolist())
-                    if girls_df is not None and col in girls_df.columns
-                    else fallback_opts
-                )
-                b_inputs[col] = st.selectbox(col.replace("_", " ").title(), opts, key=f"b_{col}")
-
-        if st.button("Check Compatibility", type="primary"):
-            s1, s2, s3, overall = compatibility_from_dicts(a_inputs, b_inputs)
-            st.markdown("### Compatibility Breakdown")
-            render_compatibility_results(s1, s2, s3, overall)
+        render_ai_suggestions_block("Couple Compatibility", summary_lines)
